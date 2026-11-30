@@ -55,3 +55,4 @@ apps/mobile/android/capacitor-cordova-android-plugins/
 
 # ─── Quarentena (arquivos isolados da auditoria) ──
 _quarantine/
+hs_err_pid*.log

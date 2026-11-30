@@ -52,20 +52,41 @@ O projeto também se baseia em decisões arquiteturais e atributos de qualidade 
 - **Banco de Dados Relacional:** MySQL 8.0
 - **Conteinerização:** Docker e Docker Compose
 
+## Estrutura do Repositório
+```
+DynaTech/
+├── apps/
+│   ├── backend/          # API Spring Boot + Dockerfile, docker-compose.yml e .env (MySQL + ngrok)
+│   └── mobile/           # App React + Vite + Capacitor (inclui o projeto nativo em android/)
+├── shared/               # Pacote @dynatech/shared (configurações BLE compartilhadas)
+├── firmware/esp32/       # Firmware do dinamômetro (PlatformIO)
+├── docs/                 # Documentação complementar
+├── iniciar.bat           # Inicia todos os serviços (back-end em Docker + front-end de produção)
+└── parar.bat             # Encerra os containers Docker
+```
+
 ## Como Executar
 
 ### Pré-requisitos
 - Android Studio (para compilar e rodar o app no smartphone)
 - Docker e Docker Compose (para rodar o MySQL, o back-end e a conexão com o ngrok)
+- JDK 25+ (para compilar o back-end com o Maven Wrapper)
 - Git (opcional)
 - Node.js (versão 18 ou superior recomendada)
 
+> **Atalho (Windows):** execute `iniciar.bat` na raiz do projeto para realizar automaticamente todos os passos abaixo. Use `parar.bat` para encerrar os containers.
+
 ### 1. Subindo o Docker
-No diretório raiz do projeto, execute:
+O arquivo `apps/backend/.env` deve conter `MYSQL_ROOT_PASSWORD`, `SPRING_MAIL_USERNAME`, `SPRING_MAIL_PASSWORD` e `NGROK_AUTHTOKEN`. Em seguida, execute:
 ```bash
-docker-compose up -d
+cd apps/backend
+
+# Gere o .jar do back-end (o Dockerfile copia target/*.jar)
+./mvnw clean package -DskipTests      # Windows: mvnw.cmd clean package -DskipTests
+
+docker-compose up -d --build
 ```
-Isso iniciará um container composto por um container do MySQL rodando na porta `3306` com a base `dynatech_db` e um container do back-end.
+Isso iniciará um container do MySQL rodando na porta `3306` com a base `dynatech_db` e um container do back-end na porta `8080`.
 
 ### 2. Rodando o Frontend (Web/Ambiente de Testes)
 ```bash
@@ -80,11 +101,12 @@ npm run dev
 
 ### 3. Rodando no Android
 ```bash
+cd apps/mobile
 # Compile os arquivos otimizados e sincronize os plugins com o código Java/Kotlin do Android
 npm run build:android
 ```
 1. Abra o **Android Studio**.
-2. Clique em *Open* e selecione a pasta `android/` que fica dentro deste repositório.
+2. Clique em *Open* e selecione a pasta `apps/mobile/android/` deste repositório.
 3. Conecte seu celular ao computador via USB (ou Wi-Fi).
 4. Clique no botão verde **Run (▶️)** no topo do Android Studio.
 

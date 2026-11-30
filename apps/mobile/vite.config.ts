@@ -29,4 +29,12 @@ export default defineConfig({
       },
     },
   },
+  preview: {
+    proxy: {
+      '/api': {
+        target: 'https://powdering-discharge-washhouse.ngrok-free.dev',
+        changeOrigin: true,
+      },
+    },
+  },
 })

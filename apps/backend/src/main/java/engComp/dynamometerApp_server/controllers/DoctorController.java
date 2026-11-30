@@ -28,8 +28,6 @@ public class DoctorController {
     private UserService userService;
 
     //GET
-<<<<<<< Updated upstream
-=======
     @GetMapping
     public ResponseEntity<DoctorResponseDTO> getDoctorByEmail(@RequestParam String email) {
         logger.info("Getting doctor by email: " + email);
@@ -37,7 +35,6 @@ public class DoctorController {
                 .map(doctor -> ResponseEntity.ok(new DoctorResponseDTO(doctor)))
                 .orElse(ResponseEntity.notFound().build());
     }
->>>>>>> Stashed changes
     @GetMapping("/doctors")
     public ResponseEntity<List<DoctorHasUserResponseDTO>> getDoctorsByUser(@RequestParam String email) {
         logger.info("Getting doctors for user: " + email);
