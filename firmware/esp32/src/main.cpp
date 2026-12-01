@@ -32,8 +32,19 @@ bool led1BlinkState = false;
 // ==========================================
 // CONFIGURAÇÕES DE PINOS DO HX711
 // ==========================================
-const int HX711_DOUT = 15; // Pino de dados (DT) do HX711
-const int HX711_SCK = 16;  // Pino de clock do HX711
+#if __has_include("hx711_config.h")
+#include "hx711_config.h"
+#else
+const int HX711_DOUT = 15;      // Pino de dados (DT) do HX711
+const int HX711_SCK = 16;       // Pino de clock do HX711
+const uint8_t HX711_GAIN = 128; // Canal A, ganho 128
+#endif
+
+#if __has_include("hx711_filter.h")
+#include "hx711_filter.h"
+#else
+#include "../include/hx711_filter.h"
+#endif
 
 // ==========================================
 // CONFIGURAÇÕES DO BOTÃO FÍSICO
@@ -42,10 +53,12 @@ const int HX711_SCK = 16;  // Pino de clock do HX711
 
 HX711 scale;
 
-// Valor de calibração (fator de escala). 
-// Como um aperto retorna ~350.000 sem escala, dividindo por 10000 teremos ~35kg.
-// Para calibrar com exatidão: coloque um peso conhecido de 1kg e ajuste o fator até a leitura ser 1.0.
-float CALIBRATION_FACTOR = 10000.0; 
+// Valor de calibração (fator de escala em contagens por kg).
+// Obtenha o valor real do seu sensor executando a rotina interativa de calibração:
+//   - PlatformIO: pio run -e calibrate -t upload
+//   - Arduino IDE: firmware/esp32/calibration/hx711_calibration/hx711_calibration.ino
+// Cole abaixo o número exibido no Monitor Serial, mantendo o sinal negativo se houver.
+float CALIBRATION_FACTOR = -99413.3203;
 
 // ==========================================
 // CONFIGURAÇÕES BLE
@@ -69,8 +82,13 @@ volatile bool deviceConnected = false;
 volatile bool isMeasuring = false;
 unsigned long measurementStartTime = 0;
 unsigned long lastLiveUpdate = 0;
+unsigned long lastDisplayUpdate = 0;
 const unsigned long MEASUREMENT_DURATION_MS = 5000; // 5 segundos
+const unsigned long DISPLAY_UPDATE_INTERVAL_MS = 200; // Limita I2C do OLED a 5 Hz durante medição
 float maxForceDetected = 0.0;
+float lastDisplayedForce = -1.0;
+Hx711ForceFilter forceFilter;
+long lastTareOffset = 0;
 
 // Variáveis para controle do display
 bool showPeak = false;
@@ -158,8 +176,19 @@ void startMeasurement() {
   digitalWrite(LED2_PIN, HIGH);
   showForceDisplay("FORCA", 0.0);
 
-  // Tara a balança no início da medição para ignorar peso da própria mão/aparelho
-  scale.tare();
+  // Tara robusta por média aparada (imune a picos) no início da medição
+  long freshOffset = lastTareOffset;
+  if (robustTareHx711(scale, TARE_MEASURE_SAMPLES, HX711_READY_TIMEOUT_MS, &freshOffset)) {
+    lastTareOffset = freshOffset;
+    Serial.printf("Tara de medição concluída (OFFSET=%ld).\n", lastTareOffset);
+  } else {
+    Serial.println("AVISO: falha na tara do HX711; mantendo offset anterior.");
+  }
+
+  // Pré-preenche a janela da mediana com o zero atual para bloquear picos nas primeiras amostras
+  forceFilter.reset(lastTareOffset);
+  lastDisplayedForce = 0.0f;
+  lastDisplayUpdate = 0;
 
   // Conta os 5 segundos a partir do fim da tara
   measurementStartTime = millis();
@@ -245,11 +274,16 @@ void setup() {
     showIdleDisplay();
   }
 
-  // Inicializa HX711
-  scale.begin(HX711_DOUT, HX711_SCK);
+  // Inicializa HX711 com tara robusta (não trava caso o sensor não responda)
+  scale.begin(HX711_DOUT, HX711_SCK, HX711_GAIN);
   scale.set_scale(CALIBRATION_FACTOR);
-  scale.tare(); // Zera a balança
-  Serial.println("Balança inicializada e tarada.");
+  if (robustTareHx711(scale, TARE_BOOT_SAMPLES, HX711_READY_TIMEOUT_MS, &lastTareOffset)) {
+    forceFilter.reset(lastTareOffset);
+    Serial.printf("Balança inicializada e tarada (OFFSET=%ld).\n", lastTareOffset);
+  } else {
+    forceFilter.reset(scale.get_offset());
+    Serial.println("AVISO: HX711 não respondeu durante o boot. Verifique as conexões.");
+  }
 
   // Inicializa o dispositivo BLE
   BLEDevice::init("Dynamometer_ESP32");
@@ -342,45 +376,48 @@ void loop() {
     
     // Verifica se já se passaram os 5 segundos
     if (currentTime - measurementStartTime <= MEASUREMENT_DURATION_MS) {
-      // Lê o valor atual do HX711 em kg (já aplicado o fator de calibração)
-      // Usamos get_units() em vez de read()
+      // Lê amostra bruta e passa pelo filtro (rejeição de falhas -> mediana de 5 -> EMA -> corte >= 0 / zona morta)
       if (scale.is_ready()) {
-        float currentForce = scale.get_units(1); // Lê 1 amostra para ser mais rápido
-
-        // Inverte a força caso a célula de carga esteja montada de cabeça para baixo
-        // ou com os fios verde/branco invertidos (gerando valores negativos)
-        currentForce = fabs(currentForce);
-        
-        // Evita mostrar ruídos pequenos quando o dinamômetro está em repouso
-        if (currentForce < 0.2) currentForce = 0.0;
-
-        // Atualiza o pico máximo
-        if (currentForce > maxForceDetected) {
-          maxForceDetected = currentForce;
-        }
-
-        // Live Update via notify (a cada 100ms)
-        if (currentTime - lastLiveUpdate >= 100) {
-          lastLiveUpdate = currentTime;
-          
-          if (deviceConnected && pCharLive) {
-            char liveStr[10];
-            dtostrf(currentForce, 1, 2, liveStr);
-            pCharLive->setValue(liveStr);
-            pCharLive->notify();
+        long raw = scale.read();
+        float currentForce = 0.0f;
+        if (forceFilter.pushRaw(raw, lastTareOffset, CALIBRATION_FACTOR, currentForce)) {
+          // Atualiza o pico máximo
+          if (currentForce > maxForceDetected) {
+            maxForceDetected = currentForce;
           }
 
-          // Atualiza o Display
-          showForceDisplay("FORCA", currentForce);
-        }
+          // Live Update via BLE notify (a cada 100ms)
+          if (currentTime - lastLiveUpdate >= 100) {
+            lastLiveUpdate = currentTime;
 
-        // Print opcional para debug na serial
-        // Serial.printf("Força atual: %.2f kg | Pico: %.2f kg\n", currentForce, maxForceDetected);
+            if (deviceConnected && pCharLive) {
+              char liveStr[10];
+              dtostrf(currentForce, 1, 2, liveStr);
+              pCharLive->setValue(liveStr);
+              pCharLive->notify();
+            }
+          }
+
+          // Atualiza o Display OLED a no máximo cada 200ms quando o valor mudar (reduz bloqueio de I2C)
+          if (currentTime - lastDisplayUpdate >= DISPLAY_UPDATE_INTERVAL_MS &&
+              fabsf(currentForce - lastDisplayedForce) >= 0.05f) {
+            lastDisplayUpdate = currentTime;
+            lastDisplayedForce = currentForce;
+            showForceDisplay("FORCA", currentForce);
+          }
+
+          // Print opcional para debug na serial
+          // Serial.printf("Força filtrada: %.2f kg (c/ sinal: %+.2f) | Pico: %.2f kg\n",
+          //               currentForce, forceFilter.lastSignedKg(), maxForceDetected);
+        }
       }
     } else {
       // Tempo de 5 segundos esgotado, finalizar medição!
       isMeasuring = false;
-      Serial.printf("Medição finalizada. Pico alcançado: %.2f kg\n", maxForceDetected);
+      Serial.printf("Medição finalizada. Pico alcançado: %.2f kg (amostras válidas: %lu, descartadas: %lu)\n",
+                    maxForceDetected,
+                    (unsigned long)forceFilter.validCount(),
+                    (unsigned long)forceFilter.rejectedCount());
 
       // Atualiza o app caso esteja conectado
       if (deviceConnected) {
@@ -418,5 +455,5 @@ void loop() {
   lastButtonState = currentButtonState;
 
   // Pequeno delay para não travar a CPU e permitir tarefas de background do BLE
-  delay(10);
+  delay(isMeasuring ? 2 : 10);
 }
